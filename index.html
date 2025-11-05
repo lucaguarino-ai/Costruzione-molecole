@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Puzzle molecolare — cicloesano grande + porte ravvicinate + snap gruppi</title>
+  <style>
+    :root{ --green:#2e7d32; --green-200:#a5d6a7; --bg:#e8f5e9; }
+    body{font-family:Arial, sans-serif; background:var(--bg); color:var(--green); text-align:center; padding:16px}
+    .wrap{max-width:1100px; margin:0 auto}
+    canvas{background:#fff; border:2px solid var(--green); margin:12px auto; display:block; touch-action:none}
+    .controls{display:flex; flex-wrap:wrap; gap:8px; justify-content:center; margin-top:8px}
+    button{border:none; background:var(--green-200); color:var(--green); padding:8px 12px; border-radius:8px; cursor:pointer}
+    button.active{outline:2px solid var(--green)}
+    #status{font-size:14px; color:#1b5e20; margin:8px 0}
+    #debug{font:12px/1.3 monospace; color:#1b5e20; max-width:1100px; margin:8px auto; text-align:left; white-space:pre-wrap}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Puzzle molecolare (snap sottogruppi • cicloesano <u>barca</u> grande)</h1>
+    <canvas id="canvas" width="980" height="560"></canvas>
+
+    <div id="status">
+      Atomi/gruppi: C, H, F, Cl, I, Br, CH, CH₂, CH₃ → porte <b>N,S,E,W</b> (femmine).<br>
+      Legami: — ═ ≡ (E/W maschi), | (N/S maschi), ruotabili ±15° con ↻/↺.<br>
+      Cicloesano <b>barca</b> grande: 6 vertici con porte femmina <b>assiali</b> (A1..A6) ed <b>equatoriali</b> (EQ1..EQ6) molto vicine ai vertici.<br>
+      Porte evidenziate per <b>groupId</b> con “Porte on/off”. Gomma: la barca si elimina solo toccando la <b>sagoma</b>.
+    </div>
+
+    <div class="controls">
+      <button id="addC">C</button>
+      <button id="addH">H</button>
+      <button id="addF">F</button>
+      <button id="addCl">Cl</button>
+      <button id="addI">I</button>
+      <button id="addBr">Br</button>
+      <button id="addCH">CH</button>
+      <button id="addCH2">CH₂</button>
+      <button id="addCH3">CH₃</button>
+
+      <button id="addBoat">Cicloesano (barca)</button>
+
+      <button id="addBond">Legame —</button>
+      <button id="addBondV">Legame |</button>
+      <button id="addBondD">Legame ═</button>
+      <button id="addBondT">Legame ≡</button>
+      <button id="rotateCW">↻ +15°</button>
+      <button id="rotateCCW">↺ −15°</button>
+
+      <button id="togglePorts">Porte on/off</button>
+      <button id="eraser">🧽 Gomma</button>
+      <button id="clearAll">🗑️ Pulisci</button>
+    </div>
+
+    <div id="debug"></div>
+  </div>
+
+  <script>
+  (function(){
+    const dbg = (msg)=>{ const el=document.getElementById('debug'); el.textContent += msg+'\n'; };
+    window.addEventListener('error', (e)=>{ dbg('[ERR] '+e.message); });
+
+    // ===== Stato & costanti =====
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+
+    const ATOM_COLOR = '#000';
+    const ATOM_FONT_SIZE = 20;
+    const ATOM_FONT = ATOM_FONT_SIZE + 'px Arial';
+
+    const PADDING_X = 9, PADDING_Y = 7;
+    const SNAP = 3;
+
+    // Direzioni / nomi porte
+    const DIRS = ['N','S','E','W','A1','A2','A3','A4','A5','A6','EQ1','EQ2','EQ3','EQ4','EQ5','EQ6'];
+
+    /** pieces: {id, kind, x,y,w,h, connectors, engaged, connections, groupId, angle?} */
+    let pieces = [];
+    let nextGroupId = 1;
+    let nextId = 1;
+
+    let drag = null;        // {index, ox, oy}
+    let eraser = false;
+    let erasingHeld = false;
+    let selected = null;    // per rotazione legami
+    let showPorts = false;  // evidenziazione porte
+
+    let snapEffects = [];
+    let animating = false;
+    const cursorRing = { x:0, y:0, visible:false };
+
+    // Punti di spawn
+    const SPAWN = {
+      C:   {x: 20,  y: 60}, H:   {x: 85,  y: 60}, F:   {x: 150, y: 60}, Cl:  {x: 215, y: 60},
+      I:   {x: 280, y: 60}, Br:  {x: 345, y: 60}, CH:  {x: 410, y: 60},
+      CH2: {x: 475, y: 60}, CH3: {x: 540, y: 60},
+      boat:{x: 610, y: 20},
+      bondH:{x: 740, y: 60}, bondV:{x: 805, y: 60}, bondD:{x: 870, y: 60}, bondT:{x: 935, y: 60}
+    };
+
+    // ===== Helpers =====
+    const toCanvas = (e)=>{ const r=canvas.getBoundingClientRect(); return {x:e.clientX-r.left, y:e.clientY-r.top}; };
+    const toCanvasTouch = (t)=>{ const r=canvas.getBoundingClientRect(); return {x:t.clientX-r.left, y:t.clientY-r.top}; };
+    const findIndexById = (id)=> pieces.findIndex(p=>p.id===id);
+    const setStatusDefault = ()=> document.getElementById('status').textContent = 'Modalità: trascina/incastra';
+    const isBond = (p)=> p && (p.kind==='bondH' || p.kind==='bondV' || p.kind==='bondD' || p.kind==='bondT');
+
+    function labelOf(kind){
+      switch(kind){
+        case 'C': return 'C'; case 'H': return 'H'; case 'F': return 'F'; case 'Cl': return 'Cl'; case 'I': return 'I'; case 'Br': return 'Br';
+        case 'CH': return 'CH'; case 'CH2': return 'CH₂'; case 'CH3': return 'CH₃';
+        case 'bondH': return '—'; case 'bondV': return '|'; case 'bondD': return '═'; case 'bondT': return '≡';
+        case 'boat': return '';
+      }
+    }
+
+    function emptyPorts(){ const o={}; DIRS.forEach(d=>o[d]='none'); return o; }
+
+    function measurePiece(p){
+      ctx.font = ATOM_FONT; const label = labelOf(p.kind);
+      if (p.kind==='bondH' || p.kind==='bondD' || p.kind==='bondT') return {w:26, h: ATOM_FONT_SIZE + PADDING_Y*2};
+      if (p.kind==='bondV') return {w: Math.max(24, ctx.measureText('|').width + PADDING_X*2), h: ATOM_FONT_SIZE + PADDING_Y*2 - 18};
+      if (p.kind==='boat') return {w: 460, h: 300}; // <<< BARCA PIÙ GRANDE
+      return {w: ctx.measureText(label).width + PADDING_X*2, h: ATOM_FONT_SIZE + PADDING_Y*2};
+    }
+
+    function initConnections(obj){
+      obj.id = nextId++;
+      const engaged = {}, conns = {};
+      DIRS.forEach(d=>{ engaged[d]=false; conns[d]=null; });
+      obj.engaged = engaged; obj.connections = conns; obj.angle = isBond(obj)?0:0; return obj;
+    }
+
+    // ===== Factories =====
+    function createAtomStandard(kind){
+      const base={kind}; const sz=measurePiece(base); const sp=SPAWN[kind]; const conn=emptyPorts();
+      conn.N='female'; conn.S='female'; conn.E='female'; conn.W='female';
+      return initConnections({ ...base, x:sp.x, y:sp.y, w:sz.w, h:sz.h, connectors:conn, groupId: nextGroupId++ });
+    }
+
+    const createC=()=>createAtomStandard('C');
+    const createH=()=>createAtomStandard('H');
+    const createF=()=>createAtomStandard('F');
+    const createCl=()=>createAtomStandard('Cl');
+    const createI=()=>createAtomStandard('I');
+    const createBr=()=>createAtomStandard('Br');
+    const createCH =()=>createAtomStandard('CH');   // CH
+    const createCH2=()=>createAtomStandard('CH2');
+    const createCH3=()=>createAtomStandard('CH3');
+
+    function createBoat(){
+      const base={kind:'boat'}; const sz=measurePiece(base); const sp=SPAWN['boat']; const conn=emptyPorts();
+      ['A1','A2','A3','A4','A5','A6','EQ1','EQ2','EQ3','EQ4','EQ5','EQ6'].forEach(k=>conn[k]='female');
+      return initConnections({ ...base, x:sp.x, y:sp.y, w:sz.w, h:sz.h, connectors:conn, groupId: nextGroupId++ });
+    }
+
+    function createBondH(){ const base={kind:'bondH'}; const sz=measurePiece(base); const sp=SPAWN['bondH']; const conn=emptyPorts(); conn.E='male'; conn.W='male'; return initConnections({ ...base, x:sp.x, y:sp.y, w:sz.w, h:sz.h, connectors:conn, groupId: nextGroupId++ }); }
+    function createBondV(){ const base={kind:'bondV'}; const sz=measurePiece(base); const sp=SPAWN['bondV']; const conn=emptyPorts(); conn.N='male'; conn.S='male'; return initConnections({ ...base, x:sp.x, y:sp.y, w:sz.w, h:sz.h, connectors:conn, groupId: nextGroupId++ }); }
+    function createBondD(){ const base={kind:'bondD'}; const sz=measurePiece(base); const sp=SPAWN['bondD']; const conn=emptyPorts(); conn.E='male'; conn.W='male'; return initConnections({ ...base, x:sp.x, y:sp.y, w:sz.w, h:sz.h, connectors:conn, groupId: nextGroupId++ }); }
+    function createBondT(){ const base={kind:'bondT'}; const sz=measurePiece(base); const sp=SPAWN['bondT']; const conn=emptyPorts(); conn.E='male'; conn.W='male'; return initConnections({ ...base, x:sp.x, y:sp.y, w:sz.w, h:sz.h, connectors:conn, groupId: nextGroupId++ }); }
+
+    // ===== Geometria =====
+    const isComplement = (a,b)=> (a==='male' && b==='female') || (a==='female' && b==='male');
+
+    // Gruppo → colore (deterministico)
+    function colorForGroup(gid, isMale){
+      const h = (gid*57) % 360;     // distribuzione rapida
+      const s = 70;
+      const l = isMale ? 35 : 45;   // maschio un filo più scuro
+      return { stroke: `hsl(${h} ${s}% ${l}%)`, fill: `hsla(${h} ${s}% ${l}% / 0.85)` };
+    }
+
+    // Hit test per pezzi (barca = poligono; altri = bounding box)
+    function pieceHitTest(a, x, y){
+      if (a.kind!=='boat'){
+        return (x>=a.x && x<=a.x+a.w && y>=a.y && y<=a.y+a.h);
+      }
+      const vs = boatVertices(a); // coordinate assolute
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(vs[0].x, vs[0].y);
+      for(let i=1;i<vs.length;i++) ctx.lineTo(vs[i].x, vs[i].y);
+      ctx.closePath();
+      const inside = ctx.isPointInPath(x, y) || ctx.isPointInStroke(x, y);
+      ctx.restore();
+      return inside;
+    }
+
+    function pieceAt(x,y){
+      for (let i=pieces.length-1;i>=0;i--){
+        const a=pieces[i];
+        if (pieceHitTest(a,x,y)) return i;
+      }
+      return -1;
+    }
+
+    function bringToFront(i){ const p = pieces.splice(i,1)[0]; pieces.push(p); return pieces.length-1; }
+
+    function rotatePoint(px,py,cx,cy,angle){
+      if (!angle) return {x:px,y:py};
+      const rad = angle*Math.PI/180; const dx=px-cx, dy=py-cy;
+      return { x: cx + dx*Math.cos(rad) - dy*Math.sin(rad), y: cy + dx*Math.sin(rad) + dy*Math.cos(rad) };
+    }
+
+    // Vertici della BARCA (adattati alla nuova dimensione)
+    function boatVertices(a){
+      const x=a.x, y=a.y, w=a.w, h=a.h;
+      const v1={x:x+35,   y:y+115};  // prua bassa sx
+      const v2={x:x+120,  y:y+55};   // alto sx
+      const v3={x:x+230,  y:y+85};   // cresta
+      const v4={x:x+340,  y:y+165};  // alto dx
+      const v5={x:x+255,  y:y+210};  // poppa bassa dx
+      const v6={x:x+135,  y:y+180};  // basso centro
+      return [v1,v2,v3,v4,v5,v6];
+    }
+
+    // Porte molto vicine ai vertici (offset ~5 px)
+    function boatPorts(a){
+      const vs = boatVertices(a);
+      const off = 5;
+      const A = [
+        {x:vs[0].x, y:vs[0].y+off}, // A1 down
+        {x:vs[1].x, y:vs[1].y-off}, // A2 up
+        {x:vs[2].x, y:vs[2].y+off}, // A3 down
+        {x:vs[3].x, y:vs[3].y-off}, // A4 up
+        {x:vs[4].x, y:vs[4].y+off}, // A5 down
+        {x:vs[5].x, y:vs[5].y-off}, // A6 up
+      ];
+      const EQ = [
+        {x:vs[0].x-off, y:vs[0].y+1},
+        {x:vs[1].x-off, y:vs[1].y-1},
+        {x:vs[2].x+off, y:vs[2].y},
+        {x:vs[3].x+off, y:vs[3].y+1},
+        {x:vs[4].x+off, y:vs[4].y+1},
+        {x:vs[5].x-off, y:vs[5].y+1},
+      ];
+      return {vs,A,EQ};
+    }
+
+    function getPorts(a){
+      const ports = {}; const cx=a.x+a.w/2, cy=a.y+a.h/2;
+      if (a.kind==='boat'){
+        const {A,EQ} = boatPorts(a);
+        for (let i=0;i<6;i++) ports['A'+(i+1)]  = {x:A[i].x,  y:A[i].y,  side:'A'+(i+1)};
+        for (let i=0;i<6;i++) ports['EQ'+(i+1)] = {x:EQ[i].x, y:EQ[i].y, side:'EQ'+(i+1)};
+        return ports;
+      }
+      const base = {
+        N: {x:a.x + a.w*0.5, y:a.y},
+        S: {x:a.x + a.w*0.5, y:a.y + a.h},
+        E: {x:a.x + a.w,     y:a.y + a.h*0.5},
+        W: {x:a.x,           y:a.y + a.h*0.5},
+      };
+      for (const d of ['N','S','E','W']){
+        if ((a.connectors[d]||'none')==='none') continue;
+        const pt = base[d]; if (!pt) continue;
+        if (isBond(a) && a.angle){ const r=rotatePoint(pt.x,pt.y,cx,cy,a.angle); ports[d]={x:r.x,y:r.y,side:d}; }
+        else { ports[d]={x:pt.x,y:pt.y,side:d}; }
+      }
+      return ports;
+    }
+
+    // ===== Snap tra SOTTOGRUPPI =====
+    function groupMembers(gid){ return pieces.filter(p=>p.groupId===gid); }
+
+    // FIX: aggiunto ignoreGroupId per ignorare collisioni con tutto il gruppo target
+    function wouldCollideGroup(gid, dx, dy, ignorePeerId, ignoreGroupId){
+      const members = groupMembers(gid);
+      for (const A of members){
+        const Ax=A.x+dx, Ay=A.y+dy, Aw=A.w, Ah=A.h;
+        for (const B of pieces){
+          if (B.groupId===gid) continue;
+          if (ignorePeerId && B.id===ignorePeerId) continue;
+          if (ignoreGroupId && B.groupId===ignoreGroupId) continue; // NEW
+          if (Ax < B.x + B.w && Ax + Aw > B.x && Ay < B.y + B.h && Ay + Ah > B.y) return true;
+        }
+      }
+      return false;
+    }
+
+    function translateGroup(gid, dx, dy){ pieces.forEach(p=>{ if(p.groupId===gid){ p.x+=dx; p.y+=dy; }}); }
+
+    function trySnapGroup(gid){
+      const movers = groupMembers(gid);
+      const portsA = movers.flatMap(m=>{ const ps=getPorts(m); return Object.keys(ps).filter(k=>!m.engaged[k]).map(k=>({owner:m, key:k, pt:ps[k]})); });
+      if (!portsA.length) return false;
+      for (const B of pieces){
+        if (B.groupId===gid) continue;
+        const portsB = getPorts(B);
+        const freeB = Object.keys(portsB).filter(k=>!B.engaged[k]).map(k=>({key:k, pt:portsB[k]}));
+        for (const a of portsA){
+          const typeA = (a.owner.connectors[a.key]||'none'); if (typeA==='none') continue;
+          for (const b of freeB){
+            const typeB = (B.connectors[b.key]||'none'); if (!isComplement(typeA,typeB)) continue;
+            const d = Math.hypot(a.pt.x-b.pt.x, a.pt.y-b.pt.y); if (d>SNAP) continue;
+            const dx = b.pt.x - a.pt.x, dy = b.pt.y - a.pt.y;
+            if (wouldCollideGroup(gid, dx, dy, B.id, B.groupId)) continue;
+            translateGroup(gid, dx, dy);
+            a.owner.engaged[a.key]=true; B.engaged[b.key]=true;
+            a.owner.connections[a.key]={peerId:B.id, peerSide:b.key};
+            B.connections[b.key]={peerId:a.owner.id, peerSide:a.key};
+            mergeGroups(gid, B.groupId);
+            addSnapEffect(b.pt.x,b.pt.y);
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    function rebuildGroups(){
+      const n=pieces.length, visited=new Array(n).fill(false);
+      for (let i=0;i<n;i++){
+        if (visited[i]) continue;
+        const q=[i]; visited[i]=true; const members=[i];
+        while(q.length){
+          const u=q.shift(); const U=pieces[u];
+          for (const s of DIRS){
+            const c=U.connections[s]; if(!c) continue;
+            const v=findIndexById(c.peerId); if(v<0||visited[v]) continue;
+            visited[v]=true; q.push(v); members.push(v);
+          }
+        }
+        const newId=nextGroupId++; members.forEach(idx=>pieces[idx].groupId=newId);
+      }
+    }
+    function mergeGroups(gKeep,gMove){ if(gKeep===gMove) return; pieces.forEach(p=>{ if(p.groupId===gMove) p.groupId=gKeep; }); }
+
+    // ===== Disegno =====
+    function drawPiece(a){
+      ctx.save();
+      const angle = (isBond(a) ? (a.angle||0) : 0);
+      const cx=a.x+a.w/2, cy=a.y+a.h/2; ctx.translate(cx,cy); if (angle) ctx.rotate(angle*Math.PI/180); ctx.translate(-a.w/2,-a.h/2);
+      if (a.kind!=='boat'){ ctx.fillStyle='#fff'; ctx.fillRect(0,0,a.w,a.h); }
+      ctx.fillStyle=ATOM_COLOR; ctx.strokeStyle=ATOM_COLOR; ctx.lineWidth=2; ctx.font=ATOM_FONT; ctx.textBaseline='middle';
+      if (a.kind==='boat'){
+        const vs = boatVertices({x:0,y:0,w:a.w,h:a.h});
+        ctx.beginPath(); ctx.moveTo(vs[0].x,vs[0].y); for(let k=1;k<vs.length;k++) ctx.lineTo(vs[k].x,vs[k].y); ctx.closePath(); ctx.stroke();
+      } else {
+        const label=labelOf(a.kind); const tw=ctx.measureText(label).width; ctx.fillText(label,(a.w-tw)/2,a.h/2);
+      }
+      ctx.restore();
+
+      if (showPorts) drawPortsForPiece(a);
+    }
+
+    // Porte: colorazione per groupId
+    function drawPortsForPiece(a){
+      const ports = getPorts(a);
+      for (const side in ports){
+        const t = a.connectors[side] || 'none'; if (t==='none') continue;
+        const pt = ports[side];
+        const engaged = !!a.engaged[side];
+        const palette = colorForGroup(a.groupId, t==='male');
+
+        ctx.save();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = palette.stroke;
+        ctx.fillStyle   = palette.fill;
+
+        if (t==='female'){
+          ctx.beginPath(); ctx.arc(pt.x, pt.y, 4, 0, Math.PI*2);
+          if (engaged) ctx.fill(); else ctx.stroke();
+        } else {
+          const r=4;
+          if (engaged){ ctx.fillRect(pt.x-r, pt.y-r, r*2, r*2); }
+          else { ctx.strokeRect(pt.x-r, pt.y-r, r*2, r*2); }
+        }
+        ctx.restore();
+      }
+    }
+
+    function draw(ts){
+      ctx.clearRect(0,0,canvas.width,canvas.height);
+      pieces.forEach(p=>drawPiece(p));
+      if (snapEffects.length){
+        const now=ts||performance.now(); const D=240;
+        for(let i=snapEffects.length-1;i>=0;i--){
+          const fx=snapEffects[i]; const t=(now-fx.start)/D;
+          if(t>=1){ snapEffects.splice(i,1); continue;}
+          const r=4+10*t, alpha=1-t;
+          ctx.beginPath(); ctx.arc(fx.x,fx.y,r,0,Math.PI*2);
+          ctx.strokeStyle=`rgba(76,175,80,${alpha})`; ctx.lineWidth=2; ctx.stroke();
+        }
+      }
+      if (eraser && erasingHeld && cursorRing.visible){
+        ctx.beginPath(); ctx.arc(cursorRing.x,cursorRing.y,9,0,Math.PI*2);
+        ctx.strokeStyle='rgba(76,175,80,0.9)'; ctx.lineWidth=2; ctx.stroke();
+      }
+    }
+
+    function addSnapEffect(x,y){ snapEffects.push({x,y,start:performance.now()}); if(!animating){ animating=true; requestAnimationFrame(tick);} }
+    function triggerCursorRing(x,y,isActive){ if(!eraser) return; if(!isActive){ cursorRing.visible=false; return;} cursorRing.x=x; cursorRing.y=y; cursorRing.visible=true; if(!animating){ animating=true; requestAnimationFrame(tick);} }
+    function tick(ts){ draw(ts); const stillFx= snapEffects.length>0; const stillRing= eraser && erasingHeld && cursorRing.visible; if(stillFx||stillRing){ requestAnimationFrame(tick);} else { animating=false; } }
+
+    // ===== Gomma =====
+    function unlinkPieceById(id){
+      const i=findIndexById(id); if(i<0) return; const A=pieces[i];
+      for(const s of DIRS){
+        const c=A.connections[s];
+        if(!c){ if(A.engaged) A.engaged[s]=false; continue;}
+        const j=findIndexById(c.peerId);
+        if(j>=0){
+          const B=pieces[j];
+          if(B.connections && B.connections[c.peerSide]) B.connections[c.peerSide]=null;
+          if(B.engaged) B.engaged[c.peerSide]=false;
+        }
+        A.connections[s]=null; A.engaged[s]=false;
+      }
+    }
+    function disableEraser(){
+      if(!eraser) return; eraser=false; erasingHeld=false; cursorRing.visible=false;
+      document.getElementById('eraser').classList.remove('active'); setStatusDefault(); draw();
+    }
+
+    // ===== Eventi UI =====
+    const bindAdd = (id, factory)=>{ document.getElementById(id).onclick=()=>{ disableEraser(); const p=factory(); pieces.push(p); selected=isBond(p)?p:null; draw(); }; };
+    bindAdd('addC', createC); bindAdd('addH', createH); bindAdd('addF', createF); bindAdd('addCl', createCl); bindAdd('addI', createI); bindAdd('addBr', createBr);
+    bindAdd('addCH', createCH);
+    bindAdd('addCH2', createCH2); bindAdd('addCH3', createCH3); bindAdd('addBoat', createBoat);
+    bindAdd('addBond', createBondH); bindAdd('addBondV', createBondV); bindAdd('addBondD', createBondD); bindAdd('addBondT', createBondT);
+
+    const portsBtn = document.getElementById('togglePorts');
+    portsBtn.onclick = ()=>{ showPorts = !showPorts; portsBtn.classList.toggle('active', showPorts); draw(); };
+
+    const eraserBtn = document.getElementById('eraser');
+    eraserBtn.onclick=()=>{ eraser=!eraser; erasingHeld=false; cursorRing.visible=false; selected=null;
+      eraserBtn.classList.toggle('active', eraser);
+      document.getElementById('status').textContent = eraser? 'Gomma attiva: tieni premuto per eliminare (barca solo su sagoma).' : 'Modalità: trascina/incastra';
+      draw();
+    };
+    document.getElementById('clearAll').onclick=()=>{ disableEraser(); pieces=[]; selected=null; draw(); };
+
+    document.getElementById('rotateCW').onclick = ()=>{ disableEraser(); if (selected && isBond(selected)){ selected.angle = (selected.angle + 15) % 360; draw(); } };
+    document.getElementById('rotateCCW').onclick = ()=>{ disableEraser(); if (selected && isBond(selected)){ selected.angle = (selected.angle - 15 + 360) % 360; draw(); } };
+
+    // ===== Eventi canvas =====
+    function selectAt(x,y){ const i=pieceAt(x,y); if(i===-1){ selected=null; draw(); return -1;} const topIndex=bringToFront(i); selected=pieces[topIndex]; draw(); return topIndex; }
+
+    // cancellazione precisa (usa pieceHitTest; barca cancellata solo su sagoma)
+    function tryEraseAt(x,y){
+      // trova il top-most che passa l'hit test
+      for (let i=pieces.length-1;i>=0;i--){
+        const p = pieces[i];
+        if (pieceHitTest(p,x,y)){
+          const id=p.id;
+          if (selected && selected.id===id) selected=null;
+          unlinkPieceById(id);
+          pieces.splice(i,1);
+          rebuildGroups();
+          draw();
+          return;
+        }
+      }
+    }
+
+    canvas.addEventListener('mousedown', e=>{
+      const {x,y}=toCanvas(e);
+      if (eraser){ erasingHeld = true; triggerCursorRing(x,y,true); tryEraseAt(x,y); return; }
+      const idx = selectAt(x,y); if (idx===-1) return; const p=pieces[idx]; drag={index:idx, ox:x-p.x, oy:y-p.y};
+    });
+
+    canvas.addEventListener('mousemove', e=>{
+      const {x,y}=toCanvas(e);
+      if (eraser && erasingHeld){ triggerCursorRing(x,y,true); tryEraseAt(x,y); return; }
+      if (!drag) return;
+      const A=pieces[drag.index];
+      const nx=x-drag.ox, ny=y-drag.oy; const dx=nx-A.x, dy=ny-A.y;
+      const g=A.groupId; pieces.forEach(p=>{ if(p.groupId===g){ p.x+=dx; p.y+=dy; }});
+      trySnapGroup(g);
+      draw();
+    });
+
+    window.addEventListener('mouseup', ()=>{ if (eraser){ erasingHeld=false; triggerCursorRing(0,0,false);} drag=null; });
+
+    // touch
+    canvas.addEventListener('touchstart', e=>{
+      if(!e.touches.length) return; const t=e.touches[0]; const {x,y}=toCanvasTouch(t);
+      if (eraser){ erasingHeld=true; triggerCursorRing(x,y,true); tryEraseAt(x,y); return; }
+      const idx = selectAt(x,y); if (idx===-1) return; const p=pieces[idx]; drag={index:idx, ox:x-p.x, oy:y-p.y};
+    }, {passive:true});
+
+    canvas.addEventListener('touchmove', e=>{
+      if(!e.touches.length) return; const t=e.touches[0]; const {x,y}=toCanvasTouch(t);
+      if (eraser && erasingHeld){ triggerCursorRing(x,y,true); tryEraseAt(x,y); return; }
+      if (!drag) return;
+      const A=pieces[drag.index];
+      const nx=x-drag.ox, ny=y-drag.oy; const dx=nx-A.x, dy=ny-A.y; const g=A.groupId;
+      pieces.forEach(p=>{ if(p.groupId===g){ p.x+=dx; p.y+=dy; }});
+      trySnapGroup(g); draw();
+    }, {passive:true});
+
+    canvas.addEventListener('touchend', ()=>{ if (eraser){ erasingHeld=false; triggerCursorRing(0,0,false);} drag=null; }, {passive:true});
+
+    // ===== Self-tests rapidi =====
+    (function tests(){
+      try{
+        const boat=createBoat(); const ports=getPorts(boat);
+        ['A1','A2','A3','A4','A5','A6','EQ1','EQ2','EQ3','EQ4','EQ5','EQ6'].forEach(k=>{ if(!ports[k]) throw new Error('Porta barca mancante '+k); });
+        // test snap tra gruppi: (C —) come gruppo che si aggancia a barca su EQ3
+        pieces=[createBoat(), createC(), createBondH()];
+        const b=pieces[0], C1=pieces[1], B1=pieces[2];
+        // aggancia C— (tra loro)
+        B1.x=C1.x+C1.w-1; B1.y=C1.y; selected=B1;
+        const gC=C1.groupId;
+        trySnapGroup(gC); // può non unire se troppo lontani: li spostiamo sotto
+        const portEQ3=getPorts(b)['EQ3'];
+        const dx=portEQ3.x - (C1.x + C1.w); const dy=portEQ3.y - (C1.y + C1.h/2);
+        translateGroup(gC, dx, dy);
+        trySnapGroup(gC);
+      }catch(e){ console.warn('[TEST] failure:', e); }
+      finally{ pieces=[]; draw(); }
+    })();
+
+    draw(); dbg('Pronto: barca grande + porte vicine + snap gruppi + CH + colori porte + gomma precisa.');
+  })();
+  </script>
+</body>
+</html>
